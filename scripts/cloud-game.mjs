@@ -3,12 +3,17 @@ import { mkdir, open, readFile, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { pathToFileURL } from "node:url";
+import { withFileLock } from "./file-lock.mjs";
 import { lockCamera, moveCamera, withDevTools } from "./headless_camera.mjs";
 
 const gameUrl = "https://sr.mihoyo.com/cloud/#/";
 const stateDir = resolve(process.env.STAR_RAIL_STATE_DIR ||
   join(process.env.XDG_STATE_HOME || join(homedir(), ".local", "state"), "star-rail-collect-kit"));
 const profile = join(stateDir, "profile");
+const exclusiveCommands = new Set(["start", "stop", "click", "drag", "scroll", "key", "lock", "turn"]);
+
+class GameTabUnavailable extends Error {}
 
 const help = `Usage: ./scripts/cloud-game <command>
   start | status | stop
@@ -65,14 +70,14 @@ async function gameSocket(browser) {
   const tabs = (await response.json()).filter((tab) =>
     tab.type === "page" && /^https:\/\/sr\.mihoyo\.com\/cloud(?:[/?#]|$)/.test(tab.url));
   if (tabs.length !== 1 || !/^[a-f0-9]+$/i.test(tabs[0].id)) {
-    throw new Error("Expected one Cloud Star Rail tab in the dedicated browser.");
+    throw new GameTabUnavailable("Expected one Cloud Star Rail tab in the dedicated browser.");
   }
   return `ws://${browser.address}/devtools/page/${tabs[0].id}`;
 }
 
 function number(text, label, min = -100000, max = 100000) {
   const value = Number(text);
-  if (text === undefined || !Number.isInteger(value) || value < min || value > max) {
+  if (!text?.trim() || !Number.isInteger(value) || value < min || value > max) {
     throw new Error(`${label} must be an integer between ${min} and ${max}.`);
   }
   return value;
@@ -148,7 +153,8 @@ async function gameCommand(command, args, send, evaluate) {
         const layer = document.querySelector('.game-player__event-layer');
         const video = document.querySelector('.game-player__video');
         const disconnected = document.body.innerText.includes('连接中断');
-        return { running: true, title: document.title, active: !document.hidden && document.hasFocus(),
+        return { running: true, state: disconnected ? 'disconnected' : layer ? 'player' : 'page',
+          title: document.title, active: !document.hidden && document.hasFocus(),
           player: !!layer, disconnected, pointerCaptured: !!layer && document.pointerLockElement === layer,
           video: video?.videoWidth ? [video.videoWidth, video.videoHeight] : null };
       })()`);
@@ -176,35 +182,62 @@ async function gameCommand(command, args, send, evaluate) {
   }
 }
 
-async function main() {
-  const [command, ...args] = process.argv.slice(2);
-  if (!command || ["help", "--help", "-h"].includes(command)) return console.log(help);
+const browserOperations = { startBrowser, browserEndpoint, gameSocket, withDevTools };
+
+export async function runCloudGame([command, ...args], operations = browserOperations, directory = stateDir) {
+  if (!command || ["help", "--help", "-h"].includes(command)) return help;
   const counts = { start: [0, 0], stop: [0, 0], status: [0, 0], shot: [0, 1], lock: [0, 0],
     turn: [1, 2], key: [1, 2], click: [2, 4], drag: [4, 5], scroll: [3, 3] };
   const range = Object.hasOwn(counts, command) && counts[command];
   if (!range || args.length < range[0] || args.length > range[1]) throw new Error(help);
-  if (command === "start") return console.log(JSON.stringify(await startBrowser()));
+  const run = async () => {
+    if (command === "start") return operations.startBrowser();
 
-  const browser = await browserEndpoint();
-  if (!browser) {
-    if (command === "status" || command === "stop") return console.log('{"running":false}');
-    throw new Error("The dedicated browser is stopped. Run start first.");
-  }
-  if (command === "stop") {
-    await withDevTools(browser.socket, (send) => send("Browser.close")).catch(() => {});
-    for (let i = 0; i < 20; i++) {
-      if (!(await browserEndpoint())) return console.log('{"running":false}');
-      await delay(100);
+    const browser = await operations.browserEndpoint();
+    if (!browser) {
+      if (command === "status" || command === "stop") return { running: false };
+      throw new Error("The dedicated browser is stopped. Run start first.");
     }
-    throw new Error("Chrome is still running.");
-  }
+    if (command === "stop") {
+      const closeError = await operations.withDevTools(browser.socket, (send) => send("Browser.close"))
+        .then(() => null, (error) => error);
+      for (let i = 0; i < 20; i++) {
+        if (!(await operations.browserEndpoint())) return { running: false };
+        await delay(100);
+      }
+      throw new Error(`Chrome is still running.${closeError ? ` ${closeError.message}` : ""}`);
+    }
 
-  const result = await withDevTools(await gameSocket(browser),
-    (send, evaluate) => gameCommand(command, args, send, evaluate));
-  if (result !== undefined) console.log(typeof result === "string" ? result : JSON.stringify(result));
+    let socket;
+    try {
+      socket = await operations.gameSocket(browser);
+    } catch (error) {
+      if (command === "status" && error instanceof GameTabUnavailable) {
+        return { running: true, state: "tab-unavailable", reason: error.message };
+      }
+      throw error;
+    }
+    return operations.withDevTools(socket, (send, evaluate) => gameCommand(command, args, send, evaluate));
+  };
+
+  if (!exclusiveCommands.has(command)) return run();
+  if (command === "start") await mkdir(directory, { recursive: true, mode: 0o700 });
+  try {
+    return await withFileLock(join(directory, "session.lock"), run);
+  } catch (error) {
+    if (error.code === "ENOENT" && !(await operations.browserEndpoint())) {
+      if (command === "stop") return { running: false };
+      if (command !== "start") throw new Error("The dedicated browser is stopped. Run start first.");
+    }
+    throw error;
+  }
 }
 
-main().catch((error) => {
-  console.error(error.message);
-  process.exitCode = 1;
-});
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  runCloudGame(process.argv.slice(2)).then((result) => {
+    if (result !== undefined) console.log(typeof result === "string" ? result : JSON.stringify(result));
+  }).catch((error) => {
+    console.error(error.message);
+    process.exitCode = 1;
+  });
+}

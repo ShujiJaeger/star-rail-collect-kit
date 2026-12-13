@@ -80,34 +80,54 @@ function prepareCameraLock() {
   return { x, y };
 }
 
-export async function withDevTools(socketUrl, run) {
-  const socket = new WebSocket(socketUrl);
+export async function withDevTools(socketUrl, run, {
+  connect = (url) => new WebSocket(url),
+  timeoutMs = 5000,
+} = {}) {
+  const socket = connect(socketUrl);
+  const opening = new AbortController();
   try {
-    await new Promise((resolve, reject) => {
-      const timeout = AbortSignal.timeout(5000);
-      timeout.addEventListener("abort", () => reject(new Error("DevTools connection timed out.")), { once: true });
-      socket.addEventListener("open", resolve, { once: true });
-      socket.addEventListener("error", () => reject(new Error("Could not connect to the DevTools tab.")), { once: true });
-    });
+    let openTimer;
+    try {
+      await new Promise((resolve, reject) => {
+        const options = { once: true, signal: opening.signal };
+        openTimer = setTimeout(() => reject(new Error("DevTools connection timed out.")), timeoutMs);
+        socket.addEventListener("open", resolve, options);
+        socket.addEventListener("error", () => reject(new Error("Could not connect to the DevTools tab.")), options);
+        socket.addEventListener("close", () => reject(new Error("DevTools closed before connecting.")), options);
+      });
+    } finally {
+      clearTimeout(openTimer);
+      opening.abort();
+    }
 
     let nextId = 0;
     const send = async (method, params = {}) => {
       const id = ++nextId;
       const listeners = new AbortController();
       const { signal } = listeners;
+      let replyTimer;
       try {
         return await new Promise((resolve, reject) => {
-          AbortSignal.timeout(5000).addEventListener("abort", () => reject(new Error(`${method} timed out.`)), { signal });
+          replyTimer = setTimeout(() => reject(new Error(`${method} timed out.`)), timeoutMs);
           socket.addEventListener("close", () => reject(new Error("DevTools closed the connection.")), { signal });
+          socket.addEventListener("error", () => reject(new Error("DevTools connection failed.")), { signal });
           socket.addEventListener("message", ({ data }) => {
-            const reply = JSON.parse(data);
-            if (reply.id !== id) return;
+            let reply;
+            try {
+              reply = JSON.parse(data);
+            } catch {
+              reject(new Error("DevTools returned invalid JSON."));
+              return;
+            }
+            if (reply?.id !== id) return;
             if (reply.error) reject(new Error(reply.error.message));
             else resolve(reply.result);
           }, { signal });
           socket.send(JSON.stringify({ id, method, params }));
         });
       } finally {
+        clearTimeout(replyTimer);
         listeners.abort();
       }
     };
